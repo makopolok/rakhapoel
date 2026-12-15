@@ -11,7 +11,7 @@ crons = ["*/15 * * * *"]
 # then paste the id it prints below.
 [[kv_namespaces]]
 binding = "SEEN_ARTICLES"
-id = "PASTE_YOUR_KV_NAMESPACE_ID_HERE"
+id = "80469791dfd247c08fdf3a5cb01a26e4"
 
 # Secrets are NOT stored here. Set them with:
 #   npx wrangler secret put TELEGRAM_BOT_TOKEN
