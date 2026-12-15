@@ -247,18 +247,26 @@ async function checkAllFeeds(env: Env): Promise<number> {
     .map((list) => list.sort((a, b) => b.sortTime - a.sortTime))
     .sort((a, b) => b[0].sortTime - a[0].sortTime);
 
-  let sentCount = 0;
-  while (sentCount < MAX_SENDS_PER_RUN && queues.some((q) => q.length > 0)) {
+  // Pick up to MAX_SENDS_PER_RUN items, one per source in turn
+  const batch: { article: Article; kvKey: string; sortTime: number }[] = [];
+  while (batch.length < MAX_SENDS_PER_RUN && queues.some((q) => q.length > 0)) {
     for (const queue of queues) {
-      if (sentCount >= MAX_SENDS_PER_RUN) break;
+      if (batch.length >= MAX_SENDS_PER_RUN) break;
       const next = queue.shift();
-      if (!next) continue;
-      // Send first; record only if Telegram accepted it, so failures retry next run
-      if (await sendTelegramMessage(env, next.article)) {
-        const ttl = next.article.published === null ? SEEN_TTL_UNDATED : SEEN_TTL_DATED;
-        await env.SEEN_ARTICLES.put(next.kvKey, "1", { expirationTtl: ttl });
-        sentCount++;
-      }
+      if (next) batch.push(next);
+    }
+  }
+
+  // Send in time order, oldest first, so the newest item ends up at the bottom of the channel
+  batch.sort((a, b) => a.sortTime - b.sortTime);
+
+  let sentCount = 0;
+  for (const next of batch) {
+    // Send first; record only if Telegram accepted it, so failures retry next run
+    if (await sendTelegramMessage(env, next.article)) {
+      const ttl = next.article.published === null ? SEEN_TTL_UNDATED : SEEN_TTL_DATED;
+      await env.SEEN_ARTICLES.put(next.kvKey, "1", { expirationTtl: ttl });
+      sentCount++;
     }
   }
   return sentCount;
