@@ -18,6 +18,8 @@ interface FeedSource {
   // true: keep only Hapoel Tel Aviv football headlines (general sports feeds)
   // false: keep everything (Hapoel-only sources such as the fans forum)
   filter: boolean;
+  // Drop items whose title, forum/category or author matches this (checked on the raw item)
+  exclude?: RegExp;
 }
 
 // 1. Feeds (RSS or Atom)
@@ -27,7 +29,8 @@ const FEED_SOURCES: FeedSource[] = [
   { name: "Walla! Sport", url: "https://rss.walla.co.il/feed/3", filter: true },
   { name: "Ynet Sport", url: "https://www.ynet.co.il/Integration/StoryRss3.xml", filter: true },
   // Fans forum: new topics only, football and basketball sections
-  { name: "השדים האדומים", url: "https://www.shedim.org/app.php/feed/topics", filter: false },
+  // Leaves out the "משמרות המהפכה של אוסישקין" forum
+  { name: "השדים האדומים", url: "https://www.shedim.org/app.php/feed/topics", filter: false, exclude: /משמרות\s*המהפכה/ },
   // Fan podcasts: every new episode
   { name: "🎙 לא מציאה", url: "https://anchor.fm/s/f5edc8f8/podcast/rss", filter: false },
   { name: "🎙 צבע אדום", url: "https://rss.castbox.fm/everest/174e9e5db0274cc790be16a25d715c7c.xml", filter: false },
@@ -93,6 +96,8 @@ async function fetchFeedSource(source: FeedSource): Promise<Article[]> {
   const matches: Article[] = [];
 
   for (const item of items) {
+    // Numeric entities decoded, tags and attributes kept, so a forum name in <category label="..."> matches too
+    if (source.exclude?.test(item.replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n))).replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16))))) continue;
     const rawTitle = item.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? "";
     // RSS: <link>url</link>; Atom: <link href="url" .../>
     const rawLink =
