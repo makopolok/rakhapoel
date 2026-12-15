@@ -160,6 +160,10 @@ function dedupeKey(url: string): string {
   return `seen:${u.origin}${u.pathname}`;
 }
 
+// Free-plan Workers allow ~50 outgoing requests per run, and Telegram allows ~20 messages a minute
+// in a channel. Send at most this many per run; the rest go out on the next cron runs.
+const MAX_SENDS_PER_RUN = 15;
+
 async function checkAllFeeds(env: Env): Promise<number> {
   const results = await Promise.allSettled([
     ...FEED_SOURCES.map(fetchFeedSource),
@@ -180,6 +184,7 @@ async function checkAllFeeds(env: Env): Promise<number> {
     } catch {
       continue;
     }
+    if (sentCount >= MAX_SENDS_PER_RUN) break;
     if (seenThisRun.has(kvKey)) continue;
     seenThisRun.add(kvKey);
 
@@ -202,8 +207,15 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/run-now") {
-      const sent = await checkAllFeeds(env);
-      return new Response(`Checked feeds. Sent ${sent} new articles.`);
+      if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
+        return new Response("Missing secret: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set.", { status: 500 });
+      }
+      try {
+        const sent = await checkAllFeeds(env);
+        return new Response(`Checked feeds. Sent ${sent} new articles (at most ${MAX_SENDS_PER_RUN} per run).`);
+      } catch (err) {
+        return new Response(`Run failed: ${err instanceof Error ? err.message : String(err)}`, { status: 500 });
+      }
     }
     return new Response("HTAFC News Bot is running.");
   },
