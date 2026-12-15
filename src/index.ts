@@ -8,6 +8,8 @@ interface Article {
   source: string;
   title: string;
   url: string;
+  // Publication time in ms since epoch, or null when the source gives no parsable date
+  published: number | null;
 }
 
 interface FeedSource {
@@ -64,6 +66,17 @@ function decodeHtmlEntities(str: string): string {
     .trim();
 }
 
+// RSS: <pubDate> (or <dc:date>). Atom: <published>, else <updated>. Returns null if none parses.
+function parseItemDate(item: string): number | null {
+  for (const tag of ["pubDate", "published", "dc:date", "updated"]) {
+    const raw = item.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, "i"))?.[1];
+    if (!raw) continue;
+    const t = Date.parse(decodeHtmlEntities(raw));
+    if (!Number.isNaN(t)) return t;
+  }
+  return null;
+}
+
 function escapeHtml(str: string): string {
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
@@ -90,7 +103,7 @@ async function fetchFeedSource(source: FeedSource): Promise<Article[]> {
     const url = decodeHtmlEntities(rawLink);
 
     if (title && url && (!source.filter || isRelevantFootballArticle(title))) {
-      matches.push({ source: source.name, title, url });
+      matches.push({ source: source.name, title, url, published: parseItemDate(item) });
     }
   }
   return matches;
@@ -124,7 +137,7 @@ async function fetchHtmlSource(source: {
         if (chunk.lastInTextNode && currentHref) {
           const title = decodeHtmlEntities(currentText);
           if (title.length > 15 && !EXCLUDE_REGEX.test(title)) {
-            articles.push({ source: source.name, title, url: currentHref });
+            articles.push({ source: source.name, title, url: currentHref, published: null });
           }
           currentHref = "";
         }
@@ -164,36 +177,88 @@ function dedupeKey(url: string): string {
 // in a channel. Send at most this many per run; the rest go out on the next cron runs.
 const MAX_SENDS_PER_RUN = 15;
 
+// Only items published in the last 24 hours are posted. Older dated items are skipped.
+const MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+const SEEN_TTL_DATED = 2592000; // 30 days: well past the 24-hour window, so a dated item cannot come back
+const SEEN_TTL_UNDATED = 31536000; // 365 days: undated items have no age check to fall back on
+
+// Undated items (the Sport1 page, or a feed item with no parsable date) cannot be aged.
+// The first time a source returns items, its undated ones are recorded as seen without posting;
+// after that, an undated item that was not there before is treated as new.
+function primedKey(source: string): string {
+  return `primed:${source}`;
+}
+
 async function checkAllFeeds(env: Env): Promise<number> {
   const results = await Promise.allSettled([
     ...FEED_SOURCES.map(fetchFeedSource),
     ...HTML_SOURCES.map(fetchHtmlSource),
   ]);
 
+  const now = Date.now();
   const candidates: Article[] = [];
   for (const r of results) {
     if (r.status === "fulfilled") candidates.push(...r.value);
   }
 
-  let sentCount = 0;
+  // Which sources have already had their undated items recorded
+  const sourcesWithUndated = [...new Set(candidates.filter((a) => a.published === null).map((a) => a.source))];
+  const primed = new Map<string, boolean>();
+  for (const source of sourcesWithUndated) {
+    primed.set(source, (await env.SEEN_ARTICLES.get(primedKey(source))) !== null);
+  }
+
+  // Collect new items per source; drop old ones before touching KV
+  const bySource = new Map<string, { article: Article; kvKey: string; sortTime: number }[]>();
   const seenThisRun = new Set<string>();
   for (const article of candidates) {
+    if (article.published !== null && now - article.published > MAX_AGE_MS) continue;
+
     let kvKey: string;
     try {
       kvKey = dedupeKey(article.url);
     } catch {
       continue;
     }
-    if (sentCount >= MAX_SENDS_PER_RUN) break;
     if (seenThisRun.has(kvKey)) continue;
     seenThisRun.add(kvKey);
 
     if (await env.SEEN_ARTICLES.get(kvKey)) continue;
 
-    // Send first; record only if Telegram accepted it, so failures retry next run
-    if (await sendTelegramMessage(env, article)) {
-      await env.SEEN_ARTICLES.put(kvKey, "1", { expirationTtl: 2592000 }); // 30 days
-      sentCount++;
+    if (article.published === null && !primed.get(article.source)) {
+      await env.SEEN_ARTICLES.put(kvKey, "1", { expirationTtl: SEEN_TTL_UNDATED });
+      continue;
+    }
+
+    const list = bySource.get(article.source) ?? [];
+    // A new undated item was first seen now, so it sorts as now
+    list.push({ article, kvKey, sortTime: article.published ?? now });
+    bySource.set(article.source, list);
+  }
+
+  for (const source of sourcesWithUndated) {
+    if (!primed.get(source)) await env.SEEN_ARTICLES.put(primedKey(source), "1");
+  }
+
+  // Round-robin across sources, newest first within each source, starting with the source
+  // whose newest item is most recent
+  const queues = [...bySource.values()]
+    .map((list) => list.sort((a, b) => b.sortTime - a.sortTime))
+    .sort((a, b) => b[0].sortTime - a[0].sortTime);
+
+  let sentCount = 0;
+  while (sentCount < MAX_SENDS_PER_RUN && queues.some((q) => q.length > 0)) {
+    for (const queue of queues) {
+      if (sentCount >= MAX_SENDS_PER_RUN) break;
+      const next = queue.shift();
+      if (!next) continue;
+      // Send first; record only if Telegram accepted it, so failures retry next run
+      if (await sendTelegramMessage(env, next.article)) {
+        const ttl = next.article.published === null ? SEEN_TTL_UNDATED : SEEN_TTL_DATED;
+        await env.SEEN_ARTICLES.put(next.kvKey, "1", { expirationTtl: ttl });
+        sentCount++;
+      }
     }
   }
   return sentCount;
