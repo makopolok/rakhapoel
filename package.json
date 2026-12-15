@@ -1,0 +1,17 @@
+{
+  "name": "rakhapoel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Telegram bot that posts Hapoel Tel Aviv FC news, podcasts and fan forum threads to a Telegram channel",
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "dev": "wrangler dev --test-scheduled",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261214.1",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.173.1"
+  }
+}

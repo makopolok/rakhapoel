@@ -1,0 +1,210 @@
+export interface Env {
+  SEEN_ARTICLES: KVNamespace;
+  TELEGRAM_BOT_TOKEN: string;
+  TELEGRAM_CHAT_ID: string;
+}
+
+interface Article {
+  source: string;
+  title: string;
+  url: string;
+}
+
+interface FeedSource {
+  name: string;
+  url: string;
+  // true: keep only Hapoel Tel Aviv football headlines (general sports feeds)
+  // false: keep everything (Hapoel-only sources such as the fans forum)
+  filter: boolean;
+}
+
+// 1. Feeds (RSS or Atom)
+const FEED_SOURCES: FeedSource[] = [
+  { name: "ONE", url: "https://www.one.co.il/cat/coop/xml/rss/newsfeed.aspx", filter: true },
+  { name: "Sport5", url: "https://www.sport5.co.il/Sip_Storage/FILES/0/4780.xml", filter: true },
+  { name: "Walla! Sport", url: "https://rss.walla.co.il/feed/3", filter: true },
+  { name: "Ynet Sport", url: "https://www.ynet.co.il/Integration/StoryRss3.xml", filter: true },
+  // Fans forum: new topics only, football and basketball sections
+  { name: "השדים האדומים", url: "https://www.shedim.org/app.php/feed/topics", filter: false },
+  // Fan podcasts: every new episode
+  { name: "🎙 לא מציאה", url: "https://anchor.fm/s/f5edc8f8/podcast/rss", filter: false },
+  { name: "🎙 צבע אדום", url: "https://rss.castbox.fm/everest/174e9e5db0274cc790be16a25d715c7c.xml", filter: false },
+  { name: "🎙 קורבה פוד", url: "https://anchor.fm/s/108c95a00/podcast/rss", filter: false },
+  { name: "🎙 הפוֹדל", url: "https://anchor.fm/s/108756314/podcast/rss", filter: false },
+  { name: "🎙 ONE הפועל תל אביב", url: "https://www.omnycontent.com/d/playlist/ae6ed7c5-9419-4a64-8b67-ae6e00cf868a/3616e511-acde-44a4-b246-ae7600d2f756/7602ca6b-0bdc-41ec-af31-ae7600d3540c/podcast.rss", filter: false },
+];
+
+// 2. Team pages without a feed (everything on them is already Hapoel)
+const HTML_SOURCES = [
+  {
+    name: "Sport1",
+    url: "https://sport1.maariv.co.il/soccer/teams/40677/",
+    linkSelector: 'a[href*="/article/"]',
+  },
+];
+
+// Hapoel Tel Aviv football, minus basketball news, for the general sports feeds
+const INCLUDE_REGEX = /הפועל\s*(תל\s*אביב|ת["״']א)/;
+const EXCLUDE_REGEX = /(יורוליג|ליגת\s*העל\s*בסל|איטודיס|כדורסל|יד\s*אליהו|היכל\s*שלמה)/;
+
+function isRelevantFootballArticle(title: string): boolean {
+  return INCLUDE_REGEX.test(title) && !EXCLUDE_REGEX.test(title);
+}
+
+function decodeHtmlEntities(str: string): string {
+  return str
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;|&#39;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/<[^>]+>/g, "")
+    .trim();
+}
+
+function escapeHtml(str: string): string {
+  return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+async function fetchFeedSource(source: FeedSource): Promise<Article[]> {
+  const res = await fetch(source.url, {
+    headers: { "User-Agent": "Mozilla/5.0 (compatible; HTAFC-News-Bot/1.0)" },
+  });
+  if (!res.ok) return [];
+
+  const xml = await res.text();
+  // RSS uses <item>, Atom uses <entry>
+  const items = xml.match(/<(item|entry)[\s>][\s\S]*?<\/\1>/gi) ?? [];
+  const matches: Article[] = [];
+
+  for (const item of items) {
+    const rawTitle = item.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? "";
+    // RSS: <link>url</link>; Atom: <link href="url" .../>
+    const rawLink =
+      item.match(/<link>([\s\S]*?)<\/link>/i)?.[1] ??
+      item.match(/<link[^>]*href="([^"]+)"/i)?.[1] ??
+      "";
+    const title = decodeHtmlEntities(rawTitle);
+    const url = decodeHtmlEntities(rawLink);
+
+    if (title && url && (!source.filter || isRelevantFootballArticle(title))) {
+      matches.push({ source: source.name, title, url });
+    }
+  }
+  return matches;
+}
+
+async function fetchHtmlSource(source: {
+  name: string;
+  url: string;
+  linkSelector: string;
+}): Promise<Article[]> {
+  const res = await fetch(source.url, {
+    headers: { "User-Agent": "Mozilla/5.0 (compatible; HTAFC-News-Bot/1.0)" },
+  });
+  if (!res.ok) return [];
+
+  const articles: Article[] = [];
+  let currentHref = "";
+  let currentText = "";
+
+  const transformed = new HTMLRewriter()
+    .on(source.linkSelector, {
+      element(el) {
+        const href = el.getAttribute("href");
+        if (href) {
+          currentHref = href.startsWith("http") ? href : new URL(href, source.url).toString();
+          currentText = "";
+        }
+      },
+      text(chunk) {
+        currentText += chunk.text;
+        if (chunk.lastInTextNode && currentHref) {
+          const title = decodeHtmlEntities(currentText);
+          if (title.length > 15 && !EXCLUDE_REGEX.test(title)) {
+            articles.push({ source: source.name, title, url: currentHref });
+          }
+          currentHref = "";
+        }
+      },
+    })
+    .transform(res);
+
+  await transformed.text();
+  return articles;
+}
+
+async function sendTelegramMessage(env: Env, article: Article): Promise<boolean> {
+  const text = `🔴⚪ <b>${escapeHtml(article.source)}</b>\n${escapeHtml(article.title)}\n\n${article.url}`;
+  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      chat_id: env.TELEGRAM_CHAT_ID,
+      text,
+      parse_mode: "HTML",
+      disable_web_page_preview: false,
+    }),
+  });
+  return res.ok;
+}
+
+// Forum links carry #p123 anchors; news links carry tracking queries. Keep the part that identifies the page.
+function dedupeKey(url: string): string {
+  const u = new URL(url);
+  if (u.hostname.endsWith("shedim.org")) {
+    return `seen:shedim:${u.searchParams.get("t") ?? u.searchParams.get("p") ?? url}`;
+  }
+  return `seen:${u.origin}${u.pathname}`;
+}
+
+async function checkAllFeeds(env: Env): Promise<number> {
+  const results = await Promise.allSettled([
+    ...FEED_SOURCES.map(fetchFeedSource),
+    ...HTML_SOURCES.map(fetchHtmlSource),
+  ]);
+
+  const candidates: Article[] = [];
+  for (const r of results) {
+    if (r.status === "fulfilled") candidates.push(...r.value);
+  }
+
+  let sentCount = 0;
+  const seenThisRun = new Set<string>();
+  for (const article of candidates) {
+    let kvKey: string;
+    try {
+      kvKey = dedupeKey(article.url);
+    } catch {
+      continue;
+    }
+    if (seenThisRun.has(kvKey)) continue;
+    seenThisRun.add(kvKey);
+
+    if (await env.SEEN_ARTICLES.get(kvKey)) continue;
+
+    // Send first; record only if Telegram accepted it, so failures retry next run
+    if (await sendTelegramMessage(env, article)) {
+      await env.SEEN_ARTICLES.put(kvKey, "1", { expirationTtl: 2592000 }); // 30 days
+      sentCount++;
+    }
+  }
+  return sentCount;
+}
+
+export default {
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(checkAllFeeds(env));
+  },
+
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === "/run-now") {
+      const sent = await checkAllFeeds(env);
+      return new Response(`Checked feeds. Sent ${sent} new articles.`);
+    }
+    return new Response("HTAFC News Bot is running.");
+  },
+};
