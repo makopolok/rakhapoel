@@ -10,6 +10,10 @@ interface Article {
   url: string;
   // Publication time in ms since epoch, or null when the source gives no parsable date
   published: number | null;
+  // Posted only to fill a run, and never more than LOW_PRIORITY_MAX_IN_A_ROW in a row in the channel
+  lowPriority?: boolean;
+  // Overrides the URL-based dedupe key (forum threads: one post per thread per day)
+  key?: string;
 }
 
 interface FeedSource {
@@ -18,8 +22,10 @@ interface FeedSource {
   // true: keep only Hapoel Tel Aviv football headlines (general sports feeds)
   // false: keep everything (Hapoel-only sources such as the fans forum)
   filter: boolean;
-  // Drop items whose title, forum/category or author matches this (checked on the raw item)
-  exclude?: RegExp;
+  // Items whose title or forum/category matches this are low priority (checked on the raw item)
+  lowPriority?: RegExp;
+  // Forum feeds: dedupe by thread title per Israel day, so a busy thread posts at most once a day
+  perThreadDaily?: boolean;
 }
 
 // 1. Feeds (RSS or Atom)
@@ -28,8 +34,10 @@ const FEED_SOURCES: FeedSource[] = [
   { name: "Walla! Sport", url: "https://rss.walla.co.il/feed/156", filter: true },
   { name: "Ynet Sport", url: "https://www.ynet.co.il/Integration/StoryRss3.xml", filter: true },
   // Fans forum: new topics only, football and basketball sections
-  // Leaves out the "משמרות המהפכה של אוסישקין" forum
-  { name: "השדים האדומים", url: "https://www.shedim.org/app.php/feed/topics", filter: false, exclude: /משמרות\s*המהפכה/ },
+  // New topics, and new replies (each active thread at most once a day). Topics from the
+  // "משמרות המהפכה של אוסישקין" forum are low priority: fillers, at most two in a row.
+  { name: "השדים האדומים", url: "https://www.shedim.org/app.php/feed/topics", filter: false, lowPriority: /משמרות\s*המהפכה/, perThreadDaily: true },
+  { name: "השדים האדומים", url: "https://www.shedim.org/app.php/feed", filter: false, lowPriority: /משמרות\s*המהפכה/, perThreadDaily: true },
   // Fan podcasts: every new episode
   { name: "🎙 לא מציאה", url: "https://anchor.fm/s/f5edc8f8/podcast/rss", filter: false },
   { name: "🎙 צבע אדום", url: "https://rss.castbox.fm/everest/174e9e5db0274cc790be16a25d715c7c.xml", filter: false },
@@ -122,18 +130,30 @@ async function fetchFeedSource(source: FeedSource): Promise<Article[]> {
 
   for (const item of items) {
     // Numeric entities decoded, tags and attributes kept, so a forum name in <category label="..."> matches too
-    if (source.exclude?.test(item.replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n))).replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16))))) continue;
+    const lowPriority =
+      source.lowPriority?.test(
+        item
+          .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+          .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16))),
+      ) ?? false;
     const rawTitle = item.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? "";
     // RSS: <link>url</link>; Atom: <link href="url" .../>
     const rawLink =
       item.match(/<link>([\s\S]*?)<\/link>/i)?.[1] ??
       item.match(/<link[^>]*href="([^"]+)"/i)?.[1] ??
       "";
-    const title = decodeHtmlEntities(rawTitle);
+    // Forum replies are titled "Forum • Re: Topic"; show and dedupe them as the thread itself
+    const title = decodeHtmlEntities(rawTitle).replace(/(^|•\s*)Re:\s*/i, "$1");
     const url = decodeHtmlEntities(rawLink);
+    const published = parseItemDate(item);
 
     if (title && url && (!source.filter || isRelevantFootballArticle(title))) {
-      matches.push({ source: source.name, title, url, published: parseItemDate(item) });
+      const article: Article = { source: source.name, title, url, published, lowPriority };
+      if (source.perThreadDaily) {
+        const day = new Date(published ?? Date.now()).toLocaleDateString("en-CA", { timeZone: "Asia/Jerusalem" });
+        article.key = `seen:thread:${source.name}:${title.slice(0, 150)}:${day}`;
+      }
+      matches.push(article);
     }
   }
   return matches;
@@ -226,6 +246,10 @@ function dedupeKey(url: string): string {
 // in a channel. Send at most this many per run; the rest go out on the next cron runs.
 const MAX_SENDS_PER_RUN = 15;
 
+// Low-priority items (the "משמרות המהפכה" forum) never fill more than this many posts in a row
+const LOW_PRIORITY_MAX_IN_A_ROW = 2;
+const LOW_PRIORITY_STREAK_KEY = "state:low-priority-streak";
+
 // Only items published in the last 24 hours are posted. Older dated items are skipped.
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
@@ -259,14 +283,16 @@ async function checkAllFeeds(env: Env): Promise<number> {
   }
 
   // Collect new items per source; drop old ones before touching KV
-  const bySource = new Map<string, { article: Article; kvKey: string; sortTime: number }[]>();
+  type Pick = { article: Article; kvKey: string; sortTime: number };
+  const bySource = new Map<string, Pick[]>();
+  const lowPriorityItems: Pick[] = [];
   const seenThisRun = new Set<string>();
   for (const article of candidates) {
     if (article.published !== null && now - article.published > MAX_AGE_MS) continue;
 
     let kvKey: string;
     try {
-      kvKey = dedupeKey(article.url);
+      kvKey = article.key ?? dedupeKey(article.url);
     } catch {
       continue;
     }
@@ -280,9 +306,14 @@ async function checkAllFeeds(env: Env): Promise<number> {
       continue;
     }
 
-    const list = bySource.get(article.source) ?? [];
     // A new undated item was first seen now, so it sorts as now
-    list.push({ article, kvKey, sortTime: article.published ?? now });
+    const pick = { article, kvKey, sortTime: article.published ?? now };
+    if (article.lowPriority) {
+      lowPriorityItems.push(pick);
+      continue;
+    }
+    const list = bySource.get(article.source) ?? [];
+    list.push(pick);
     bySource.set(article.source, list);
   }
 
@@ -297,7 +328,7 @@ async function checkAllFeeds(env: Env): Promise<number> {
     .sort((a, b) => b[0].sortTime - a[0].sortTime);
 
   // Pick up to MAX_SENDS_PER_RUN items, one per source in turn
-  const batch: { article: Article; kvKey: string; sortTime: number }[] = [];
+  const batch: Pick[] = [];
   while (batch.length < MAX_SENDS_PER_RUN && queues.some((q) => q.length > 0)) {
     for (const queue of queues) {
       if (batch.length >= MAX_SENDS_PER_RUN) break;
@@ -306,18 +337,30 @@ async function checkAllFeeds(env: Env): Promise<number> {
     }
   }
 
+  // Low-priority items only fill the slots the other sources left, newest first
+  lowPriorityItems.sort((a, b) => b.sortTime - a.sortTime);
+  batch.push(...lowPriorityItems.slice(0, MAX_SENDS_PER_RUN - batch.length));
+
   // Send in time order, oldest first, so the newest item ends up at the bottom of the channel
   batch.sort((a, b) => a.sortTime - b.sortTime);
 
+  // How many low-priority posts are at the bottom of the channel right now (carried across runs)
+  const startStreak = Number((await env.SEEN_ARTICLES.get(LOW_PRIORITY_STREAK_KEY)) ?? 0);
+  let streak = startStreak;
+
   let sentCount = 0;
   for (const next of batch) {
+    // A third low-priority post in a row waits (not marked seen) until something else is posted
+    if (next.article.lowPriority && streak >= LOW_PRIORITY_MAX_IN_A_ROW) continue;
     // Send first; record only if Telegram accepted it, so failures retry next run
     if (await sendTelegramMessage(env, next.article)) {
       const ttl = next.article.published === null ? SEEN_TTL_UNDATED : SEEN_TTL_DATED;
       await env.SEEN_ARTICLES.put(next.kvKey, "1", { expirationTtl: ttl });
+      streak = next.article.lowPriority ? streak + 1 : 0;
       sentCount++;
     }
   }
+  if (streak !== startStreak) await env.SEEN_ARTICLES.put(LOW_PRIORITY_STREAK_KEY, String(streak));
   return sentCount;
 }
 
