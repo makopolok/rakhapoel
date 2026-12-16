@@ -10,7 +10,7 @@ interface Article {
   url: string;
   // Publication time in ms since epoch, or null when the source gives no parsable date
   published: number | null;
-  // Posted only to fill a run, and never more than LOW_PRIORITY_MAX_IN_A_ROW in a row in the channel
+  // Posted only to fill the slots other items leave in a run
   lowPriority?: boolean;
   // Overrides the URL-based dedupe key (forum threads: one post per thread per day)
   key?: string;
@@ -35,7 +35,7 @@ const FEED_SOURCES: FeedSource[] = [
   { name: "Ynet Sport", url: "https://www.ynet.co.il/Integration/StoryRss3.xml", filter: true },
   // Fans forum: new topics only, football and basketball sections
   // New topics, and new replies (each active thread at most once a day). Topics from the
-  // "משמרות המהפכה של אוסישקין" forum are low priority: fillers, at most two in a row.
+  // "משמרות המהפכה של אוסישקין" board are low priority: they only fill leftover slots.
   { name: "השדים האדומים", url: "https://www.shedim.org/app.php/feed/topics", filter: false, lowPriority: /משמרות\s*המהפכה/, perThreadDaily: true },
   { name: "השדים האדומים", url: "https://www.shedim.org/app.php/feed", filter: false, lowPriority: /משמרות\s*המהפכה/, perThreadDaily: true },
   // Fan podcasts: every new episode
@@ -246,9 +246,10 @@ function dedupeKey(url: string): string {
 // in a channel. Send at most this many per run; the rest go out on the next cron runs.
 const MAX_SENDS_PER_RUN = 15;
 
-// Low-priority items (the "משמרות המהפכה" forum) never fill more than this many posts in a row
-const LOW_PRIORITY_MAX_IN_A_ROW = 2;
-const LOW_PRIORITY_STREAK_KEY = "state:low-priority-streak";
+// No source (the whole fans forum counts as one) posts more than this many times in a row in the
+// channel. Its next item waits, unmarked, until another source posts, so the channel stays varied.
+const MAX_SAME_SOURCE_IN_A_ROW = 2;
+const LAST_SOURCE_KEY = "state:last-source";
 
 // Only items published in the last 24 hours are posted. Older dated items are skipped.
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -344,23 +345,29 @@ async function checkAllFeeds(env: Env): Promise<number> {
   // Send in time order, oldest first, so the newest item ends up at the bottom of the channel
   batch.sort((a, b) => a.sortTime - b.sortTime);
 
-  // How many low-priority posts are at the bottom of the channel right now (carried across runs)
-  const startStreak = Number((await env.SEEN_ARTICLES.get(LOW_PRIORITY_STREAK_KEY)) ?? 0);
-  let streak = startStreak;
+  // Which source is at the bottom of the channel right now, and how many posts in a row it has
+  // there (carried across runs)
+  const start = (await env.SEEN_ARTICLES.get<{ source: string; count: number }>(LAST_SOURCE_KEY, "json")) ?? {
+    source: "",
+    count: 0,
+  };
+  let last = { ...start };
 
   let sentCount = 0;
   for (const next of batch) {
-    // A third low-priority post in a row waits (not marked seen) until something else is posted
-    if (next.article.lowPriority && streak >= LOW_PRIORITY_MAX_IN_A_ROW) continue;
+    // A third post in a row from the same source waits (not marked seen) until another source posts
+    if (next.article.source === last.source && last.count >= MAX_SAME_SOURCE_IN_A_ROW) continue;
     // Send first; record only if Telegram accepted it, so failures retry next run
     if (await sendTelegramMessage(env, next.article)) {
       const ttl = next.article.published === null ? SEEN_TTL_UNDATED : SEEN_TTL_DATED;
       await env.SEEN_ARTICLES.put(next.kvKey, "1", { expirationTtl: ttl });
-      streak = next.article.lowPriority ? streak + 1 : 0;
+      last = next.article.source === last.source ? { source: last.source, count: last.count + 1 } : { source: next.article.source, count: 1 };
       sentCount++;
     }
   }
-  if (streak !== startStreak) await env.SEEN_ARTICLES.put(LOW_PRIORITY_STREAK_KEY, String(streak));
+  if (last.source !== start.source || last.count !== start.count) {
+    await env.SEEN_ARTICLES.put(LAST_SOURCE_KEY, JSON.stringify(last));
+  }
   return sentCount;
 }
 
