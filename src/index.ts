@@ -24,9 +24,8 @@ interface FeedSource {
 
 // 1. Feeds (RSS or Atom)
 const FEED_SOURCES: FeedSource[] = [
-  { name: "ONE", url: "https://www.one.co.il/cat/coop/xml/rss/newsfeed.aspx", filter: true },
-  { name: "Sport5", url: "https://www.sport5.co.il/Sip_Storage/FILES/0/4780.xml", filter: true },
-  { name: "Walla! Sport", url: "https://rss.walla.co.il/feed/3", filter: true },
+  // Walla Sport, Israeli football section (feed 3 was Walla's general news feed)
+  { name: "Walla! Sport", url: "https://rss.walla.co.il/feed/156", filter: true },
   { name: "Ynet Sport", url: "https://www.ynet.co.il/Integration/StoryRss3.xml", filter: true },
   // Fans forum: new topics only, football and basketball sections
   // Leaves out the "משמרות המהפכה של אוסישקין" forum
@@ -39,12 +38,38 @@ const FEED_SOURCES: FeedSource[] = [
   { name: "🎙 ONE הפועל תל אביב", url: "https://www.omnycontent.com/d/playlist/ae6ed7c5-9419-4a64-8b67-ae6e00cf868a/3616e511-acde-44a4-b246-ae7600d2f756/7602ca6b-0bdc-41ec-af31-ae7600d3540c/podcast.rss", filter: false },
 ];
 
-// 2. Team pages without a feed (everything on them is already Hapoel)
-const HTML_SOURCES = [
+// 2. Pages without a working feed, read as HTML. ONE and Sport5 dropped their RSS feeds.
+interface HtmlSource {
+  name: string;
+  url: string;
+  // The link of each headline
+  linkSelector: string;
+  // Where the headline text sits inside the link (comma-separated); without it, all the link's text is used
+  titleSelector?: string;
+  // true: keep only Hapoel Tel Aviv football headlines; false: the page is already Hapoel-only
+  filter: boolean;
+}
+
+const HTML_SOURCES: HtmlSource[] = [
   {
     name: "Sport1",
     url: "https://sport1.maariv.co.il/soccer/teams/40677/",
     linkSelector: 'a[href*="/article/"]',
+    titleSelector: "h3",
+    filter: false,
+  },
+  {
+    name: "ONE",
+    url: "https://www.one.co.il/",
+    linkSelector: 'a[href*="/Article/"]',
+    titleSelector: "h1, h2, h3",
+    filter: true,
+  },
+  {
+    name: "Sport5",
+    url: "https://www.sport5.co.il/world.aspx?FolderID=4439",
+    linkSelector: 'h2 a[href*="articles.aspx"]',
+    filter: true,
   },
 ];
 
@@ -114,43 +139,59 @@ async function fetchFeedSource(source: FeedSource): Promise<Article[]> {
   return matches;
 }
 
-async function fetchHtmlSource(source: {
-  name: string;
-  url: string;
-  linkSelector: string;
-}): Promise<Article[]> {
+async function fetchHtmlSource(source: HtmlSource): Promise<Article[]> {
   const res = await fetch(source.url, {
     headers: { "User-Agent": "Mozilla/5.0 (compatible; HTAFC-News-Bot/1.0)" },
   });
   if (!res.ok) return [];
 
   const articles: Article[] = [];
+  const seenUrls = new Set<string>();
   let currentHref = "";
   let currentText = "";
 
-  const transformed = new HTMLRewriter()
-    .on(source.linkSelector, {
-      element(el) {
-        const href = el.getAttribute("href");
-        if (href) {
-          currentHref = href.startsWith("http") ? href : new URL(href, source.url).toString();
-          currentText = "";
-        }
-      },
-      text(chunk) {
-        currentText += chunk.text;
-        if (chunk.lastInTextNode && currentHref) {
-          const title = decodeHtmlEntities(currentText);
-          if (title.length > 15 && !EXCLUDE_REGEX.test(title)) {
-            articles.push({ source: source.name, title, url: currentHref, published: null });
-          }
-          currentHref = "";
-        }
-      },
-    })
-    .transform(res);
+  // Called when a headline link closes: by then all of its text has arrived
+  const flush = () => {
+    const href = currentHref;
+    const title = decodeHtmlEntities(currentText.replace(/\s+/g, " "));
+    currentHref = "";
+    currentText = "";
+    if (!href || seenUrls.has(href)) return;
+    if (title.length <= 15 || EXCLUDE_REGEX.test(title)) return;
+    if (source.filter && !INCLUDE_REGEX.test(title)) return;
+    seenUrls.add(href);
+    articles.push({ source: source.name, title, url: href, published: null });
+  };
 
-  await transformed.text();
+  const collect = {
+    text(chunk: Text) {
+      if (currentHref) currentText += chunk.text;
+    },
+  };
+
+  let rewriter = new HTMLRewriter().on(source.linkSelector, {
+    element(el) {
+      // HTMLRewriter gives the raw attribute, so &amp; in a query string is still encoded
+      const href = el.getAttribute("href")?.replace(/&amp;/g, "&");
+      if (!href) return;
+      try {
+        currentHref = new URL(href, source.url).toString();
+      } catch {
+        return;
+      }
+      currentText = "";
+      el.onEndTag(() => flush());
+    },
+    // Without a title selector, the whole link text is the headline
+    ...(source.titleSelector ? {} : collect),
+  });
+  if (source.titleSelector) {
+    for (const part of source.titleSelector.split(",")) {
+      rewriter = rewriter.on(`${source.linkSelector} ${part.trim()}`, collect);
+    }
+  }
+
+  await rewriter.transform(res).text();
   return articles;
 }
 
@@ -175,6 +216,9 @@ function dedupeKey(url: string): string {
   if (u.hostname.endsWith("shedim.org")) {
     return `seen:shedim:${u.searchParams.get("t") ?? u.searchParams.get("p") ?? url}`;
   }
+  // Sport5 serves every article from /articles.aspx and tells them apart by docID
+  const docId = u.searchParams.get("docID");
+  if (docId) return `seen:${u.origin}${u.pathname}?docID=${docId}`;
   return `seen:${u.origin}${u.pathname}`;
 }
 
@@ -188,7 +232,7 @@ const MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const SEEN_TTL_DATED = 2592000; // 30 days: well past the 24-hour window, so a dated item cannot come back
 const SEEN_TTL_UNDATED = 31536000; // 365 days: undated items have no age check to fall back on
 
-// Undated items (the Sport1 page, or a feed item with no parsable date) cannot be aged.
+// Undated items (the HTML pages, or a feed item with no parsable date) cannot be aged.
 // The first time a source returns items, its undated ones are recorded as seen without posting;
 // after that, an undated item that was not there before is treated as new.
 function primedKey(source: string): string {
