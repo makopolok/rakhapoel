@@ -31,6 +31,7 @@ interface FeedSource {
 // 1. Feeds (RSS or Atom)
 const FEED_SOURCES: FeedSource[] = [
   // Walla Sport, Israeli football section (feed 3 was Walla's general news feed)
+  { name: "ONE", url: "https://www.one.co.il/rss", filter: true },
   { name: "Walla! Sport", url: "https://rss.walla.co.il/feed/156", filter: true },
   { name: "Ynet Sport", url: "https://www.ynet.co.il/Integration/StoryRss3.xml", filter: true },
   // Fans forum: new topics only, football and basketball sections
@@ -46,7 +47,8 @@ const FEED_SOURCES: FeedSource[] = [
   { name: "🎙 ONE הפועל תל אביב", url: "https://www.omnycontent.com/d/playlist/ae6ed7c5-9419-4a64-8b67-ae6e00cf868a/3616e511-acde-44a4-b246-ae7600d2f756/7602ca6b-0bdc-41ec-af31-ae7600d3540c/podcast.rss", filter: false },
 ];
 
-// 2. Pages without a working feed, read as HTML. ONE and Sport5 dropped their RSS feeds.
+// 2. Pages without a working feed, read as HTML. Sport5 dropped its RSS feed. (ONE's home page is now
+// built in the browser, so ONE is read from its new feed, www.one.co.il/rss, above.)
 interface HtmlSource {
   name: string;
   url: string;
@@ -65,13 +67,6 @@ const HTML_SOURCES: HtmlSource[] = [
     linkSelector: 'a[href*="/article/"]',
     titleSelector: "h3",
     filter: false,
-  },
-  {
-    name: "ONE",
-    url: "https://www.one.co.il/",
-    linkSelector: 'a[href*="/Article/"]',
-    titleSelector: "h1, h2, h3",
-    filter: true,
   },
   {
     name: "Sport5",
