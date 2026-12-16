@@ -14,6 +14,8 @@ interface Article {
   lowPriority?: boolean;
   // Overrides the URL-based dedupe key (forum threads: one post per thread per day)
   key?: string;
+  // Records the source's first items separately from other pages under the same name
+  primeKey?: string;
 }
 
 interface FeedSource {
@@ -58,6 +60,8 @@ interface HtmlSource {
   titleSelector?: string;
   // true: keep only Hapoel Tel Aviv football headlines; false: the page is already Hapoel-only
   filter: boolean;
+  // Set when a new page joins an existing name, so its current headlines are recorded, not posted
+  primeKey?: string;
 }
 
 const HTML_SOURCES: HtmlSource[] = [
@@ -68,11 +72,13 @@ const HTML_SOURCES: HtmlSource[] = [
     titleSelector: "h3",
     filter: false,
   },
+  // Sport5's Hapoel Tel Aviv team page: football headlines about the club only
   {
     name: "Sport5",
-    url: "https://www.sport5.co.il/world.aspx?FolderID=4439",
+    url: "https://www.sport5.co.il/team.aspx?FolderID=164",
     linkSelector: 'h2 a[href*="articles.aspx"]',
-    filter: true,
+    filter: false,
+    primeKey: "Sport5:team164",
   },
 ];
 
@@ -175,7 +181,7 @@ async function fetchHtmlSource(source: HtmlSource): Promise<Article[]> {
     if (title.length <= 15 || EXCLUDE_REGEX.test(title)) return;
     if (source.filter && !INCLUDE_REGEX.test(title)) return;
     seenUrls.add(href);
-    articles.push({ source: source.name, title, url: href, published: null });
+    articles.push({ source: source.name, title, url: href, published: null, primeKey: source.primeKey });
   };
 
   const collect = {
@@ -272,7 +278,9 @@ async function checkAllFeeds(env: Env): Promise<number> {
   }
 
   // Which sources have already had their undated items recorded
-  const sourcesWithUndated = [...new Set(candidates.filter((a) => a.published === null).map((a) => a.source))];
+  const sourcesWithUndated = [
+    ...new Set(candidates.filter((a) => a.published === null).map((a) => a.primeKey ?? a.source)),
+  ];
   const primed = new Map<string, boolean>();
   for (const source of sourcesWithUndated) {
     primed.set(source, (await env.SEEN_ARTICLES.get(primedKey(source))) !== null);
@@ -297,7 +305,7 @@ async function checkAllFeeds(env: Env): Promise<number> {
 
     if (await env.SEEN_ARTICLES.get(kvKey)) continue;
 
-    if (article.published === null && !primed.get(article.source)) {
+    if (article.published === null && !primed.get(article.primeKey ?? article.source)) {
       await env.SEEN_ARTICLES.put(kvKey, "1", { expirationTtl: SEEN_TTL_UNDATED });
       continue;
     }
