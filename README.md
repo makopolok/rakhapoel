@@ -72,7 +72,9 @@ GPL-3.0, see `LICENSE`.
   caption. The photo is the story's own main picture (its `og:image`), else the picture in the feed.
   If Telegram can't use the picture, the post goes out as text, as before. Podcast episodes use their
   episode art. Forum threads stay text only.
-- Each morning from 9:00 Israel time the bot posts one supporter song from `src/songs.ts`, in full and
-  exactly as written there. It goes through the whole list without repeats, then starts again. With
+- Each morning from 9:00 Israel time the bot posts one supporter song, in full and exactly as written.
+  The songs are kept in the bot's KV storage under the key `songs:list` (a JSON list of
+  `{id, title, melody?, lyrics, youtube?}`), so they stay out of this public repo; without that key it
+  uses `src/songs.ts`. It goes through the whole list without repeats, then starts again. With
   no songs in the file, nothing is posted. Open `/song-preview` on the worker to see how the first
   song (or `?id=...`) will look, without sending it.

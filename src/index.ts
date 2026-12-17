@@ -523,14 +523,30 @@ function songMessages(song: Song): string[] {
   return messages;
 }
 
+// The song list lives in the bot's private storage (KV key "songs:list", a JSON list of songs), so the
+// words stay off the public GitHub repo. Without it, the list in src/songs.ts is used.
+const SONGS_KV_KEY = "songs:list";
+async function loadSongs(env: Env): Promise<Song[]> {
+  try {
+    const list = await env.SEEN_ARTICLES.get<Song[]>(SONGS_KV_KEY, "json");
+    if (Array.isArray(list) && list.length > 0) {
+      return list.filter((s) => s && typeof s.id === "string" && typeof s.title === "string" && typeof s.lyrics === "string");
+    }
+  } catch {
+    // Unreadable list: fall back to the file
+  }
+  return SONGS;
+}
+
 // Picks a song not posted in this round, at random. When every song has had its day, a new round starts.
 async function pickSong(env: Env): Promise<{ song: Song; used: string[] } | null> {
-  if (SONGS.length === 0) return null;
+  const songs = await loadSongs(env);
+  if (songs.length === 0) return null;
   let used = (await env.SEEN_ARTICLES.get<string[]>(SONG_USED_KEY, "json")) ?? [];
-  let left = SONGS.filter((s) => !used.includes(s.id));
+  let left = songs.filter((s) => !used.includes(s.id));
   if (left.length === 0) {
     used = [];
-    left = SONGS;
+    left = songs;
   }
   return { song: left[Math.floor(Math.random() * left.length)], used };
 }
@@ -576,9 +592,10 @@ export default {
     }
     // Shows the next song posts as they would look, without sending anything
     if (url.pathname === "/song-preview") {
-      if (SONGS.length === 0) return new Response("No songs yet: add them in src/songs.ts.");
+      const songs = await loadSongs(env);
+      if (songs.length === 0) return new Response("No songs yet.");
       const id = url.searchParams.get("id");
-      const song = SONGS.find((s) => s.id === id) ?? SONGS[0];
+      const song = songs.find((s) => s.id === id) ?? songs[0];
       return new Response(songMessages(song).join("\n\n----- next message -----\n\n"), {
         headers: { "Content-Type": "text/plain; charset=utf-8" },
       });
