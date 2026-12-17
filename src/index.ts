@@ -251,6 +251,9 @@ const MAX_SENDS_PER_RUN = 15;
 // channel. Its next item waits, unmarked, until another source posts, so the channel stays varied.
 const MAX_SAME_SOURCE_IN_A_ROW = 2;
 const LAST_SOURCE_KEY = "state:last-source";
+// ...unless the channel has been quiet this long: then the count starts again, so a single busy
+// source (the forum overnight) does not leave the channel silent for hours
+const SAME_SOURCE_RESET_MS = 2 * 60 * 60 * 1000;
 
 // Only items published in the last 24 hours are posted. Older dated items are skipped.
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -350,11 +353,9 @@ async function checkAllFeeds(env: Env): Promise<number> {
 
   // Which source is at the bottom of the channel right now, and how many posts in a row it has
   // there (carried across runs)
-  const start = (await env.SEEN_ARTICLES.get<{ source: string; count: number }>(LAST_SOURCE_KEY, "json")) ?? {
-    source: "",
-    count: 0,
-  };
-  let last = { ...start };
+  type LastSource = { source: string; count: number; at?: number };
+  const start = (await env.SEEN_ARTICLES.get<LastSource>(LAST_SOURCE_KEY, "json")) ?? { source: "", count: 0 };
+  let last: LastSource = now - (start.at ?? 0) > SAME_SOURCE_RESET_MS ? { ...start, count: 0 } : { ...start };
 
   let sentCount = 0;
   for (const next of batch) {
@@ -364,11 +365,14 @@ async function checkAllFeeds(env: Env): Promise<number> {
     if (await sendTelegramMessage(env, next.article)) {
       const ttl = next.article.published === null ? SEEN_TTL_UNDATED : SEEN_TTL_DATED;
       await env.SEEN_ARTICLES.put(next.kvKey, "1", { expirationTtl: ttl });
-      last = next.article.source === last.source ? { source: last.source, count: last.count + 1 } : { source: next.article.source, count: 1 };
+      last =
+        next.article.source === last.source
+          ? { source: last.source, count: last.count + 1, at: Date.now() }
+          : { source: next.article.source, count: 1, at: Date.now() };
       sentCount++;
     }
   }
-  if (last.source !== start.source || last.count !== start.count) {
+  if (last.source !== start.source || last.count !== start.count || last.at !== start.at) {
     await env.SEEN_ARTICLES.put(LAST_SOURCE_KEY, JSON.stringify(last));
   }
   return sentCount;
