@@ -84,20 +84,27 @@ const HTML_SOURCES: HtmlSource[] = [
 
 // Hapoel Tel Aviv football, minus basketball news, for the general sports feeds
 const INCLUDE_REGEX = /הפועל\s*(תל\s*אביב|ת["״']א)/;
-// Basketball, and betting-odds pieces (ONE's "ב-Winner קבעו את היחסים...") that list the club among others
-const EXCLUDE_REGEX = /(יורוליג|ליגת\s*העל\s*בסל|איטודיס|כדורסל|יד\s*אליהו|היכל\s*שלמה|פנרבחצ'ה|Winner|ווינר|היחסים|יחסי\s*ההימורים)/i;
+const EXCLUDE_REGEX = /(יורוליג|ליגת\s*העל\s*בסל|איטודיס|כדורסל|יד\s*אליהו|היכל\s*שלמה)/;
 // Headlines often skip the club's name and use the nickname or a key person instead
 // (coach Elinav Barda, CEO Guy Primor, owner Moise Safra)
 const KEY_NAMES_REGEX = /(האדומים|ברדה|פרימור|ספרא)/;
 // Other Hapoel clubs are "האדומים" too: a nickname-only match is dropped when the story names one of them
 const OTHER_HAPOEL_REGEX = /הפועל\s*(באר\s*שבע|ב["״']ש|ירושלים|י-ם|חיפה|פתח\s*תקו?וה|פ["״']ת|כפר\s*סבא|כ["״']ס|רעננה|חדרה|עכו|קריית\s*שמונה|ק["״']ש|רמת\s*גן|ר["״']ג|אום\s*אל[-\s]*פחם|נוף\s*הגליל|טבריה|אילת|גליל\s*עליון|חולון|ראשון)/;
 
+// Another club named in a headline
+const OTHER_CLUB_REGEX = new RegExp(
+  `(מכבי|בית["״']ר|בני\\s*(סכנין|יהודה|ריינה)|עירוני|מ\\.ס\\.\\s*אשדוד|${OTHER_HAPOEL_REGEX.source})`,
+);
+
 // title: the headline. summary: the feed's short description of the story, if any
 function isRelevantFootballArticle(title: string, summary = ""): boolean {
   const text = `${title} ${summary}`;
   if (EXCLUDE_REGEX.test(text)) return false;
-  // The club named in the headline or in the story's summary
-  if (INCLUDE_REGEX.test(text)) return true;
+  // The club named in the headline
+  if (INCLUDE_REGEX.test(title)) return true;
+  // The club named only in the summary: kept unless the headline is about another club
+  // (an odds piece on Maccabi Tel Aviv that lists Hapoel's game too)
+  if (INCLUDE_REGEX.test(summary)) return !OTHER_CLUB_REGEX.test(title);
   // The nickname or a key person in the headline, and no other Hapoel club in the story
   return KEY_NAMES_REGEX.test(title) && !OTHER_HAPOEL_REGEX.test(text);
 }
