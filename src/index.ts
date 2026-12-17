@@ -85,9 +85,20 @@ const HTML_SOURCES: HtmlSource[] = [
 // Hapoel Tel Aviv football, minus basketball news, for the general sports feeds
 const INCLUDE_REGEX = /הפועל\s*(תל\s*אביב|ת["״']א)/;
 const EXCLUDE_REGEX = /(יורוליג|ליגת\s*העל\s*בסל|איטודיס|כדורסל|יד\s*אליהו|היכל\s*שלמה)/;
+// Headlines often skip the club's name and use the nickname or a key person instead
+// (coach Elinav Barda, CEO Guy Primor, owner Moise Safra)
+const KEY_NAMES_REGEX = /(האדומים|ברדה|פרימור|ספרא)/;
+// Other Hapoel clubs are "האדומים" too: a nickname-only match is dropped when the story names one of them
+const OTHER_HAPOEL_REGEX = /הפועל\s*(באר\s*שבע|ב["״']ש|ירושלים|י-ם|חיפה|פתח\s*תקו?וה|פ["״']ת|כפר\s*סבא|כ["״']ס|רעננה|חדרה|עכו|קריית\s*שמונה|ק["״']ש|רמת\s*גן|ר["״']ג|אום\s*אל[-\s]*פחם|נוף\s*הגליל|טבריה|אילת|גליל\s*עליון|חולון|ראשון)/;
 
-function isRelevantFootballArticle(title: string): boolean {
-  return INCLUDE_REGEX.test(title) && !EXCLUDE_REGEX.test(title);
+// title: the headline. summary: the feed's short description of the story, if any
+function isRelevantFootballArticle(title: string, summary = ""): boolean {
+  const text = `${title} ${summary}`;
+  if (EXCLUDE_REGEX.test(text)) return false;
+  // The club named in the headline or in the story's summary
+  if (INCLUDE_REGEX.test(text)) return true;
+  // The nickname or a key person in the headline, and no other Hapoel club in the story
+  return KEY_NAMES_REGEX.test(title) && !OTHER_HAPOEL_REGEX.test(text);
 }
 
 function decodeHtmlEntities(str: string): string {
@@ -147,8 +158,11 @@ async function fetchFeedSource(source: FeedSource): Promise<Article[]> {
     const title = decodeHtmlEntities(rawTitle).replace(/(^|•\s*)Re:\s*/i, "$1");
     const url = decodeHtmlEntities(rawLink);
     const published = parseItemDate(item);
+    // RSS: <description>; Atom: <summary>. Decoded twice: feeds often put escaped HTML inside it
+    const rawSummary = item.match(/<(description|summary)[^>]*>([\s\S]*?)<\/\1>/i)?.[2] ?? "";
+    const summary = decodeHtmlEntities(decodeHtmlEntities(rawSummary)).replace(/\s+/g, " ").slice(0, 600);
 
-    if (title && url && (!source.filter || isRelevantFootballArticle(title))) {
+    if (title && url && (!source.filter || isRelevantFootballArticle(title, summary))) {
       const article: Article = { source: source.name, title, url, published, lowPriority };
       if (source.perThreadDaily) {
         const day = new Date(published ?? Date.now()).toLocaleDateString("en-CA", { timeZone: "Asia/Jerusalem" });
@@ -179,7 +193,7 @@ async function fetchHtmlSource(source: HtmlSource): Promise<Article[]> {
     currentText = "";
     if (!href || seenUrls.has(href)) return;
     if (title.length <= 15 || EXCLUDE_REGEX.test(title)) return;
-    if (source.filter && !INCLUDE_REGEX.test(title)) return;
+    if (source.filter && !isRelevantFootballArticle(title)) return;
     seenUrls.add(href);
     articles.push({ source: source.name, title, url: href, published: null, primeKey: source.primeKey });
   };
