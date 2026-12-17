@@ -65,3 +65,14 @@ It answers with how many new items it sent. The first run posts everything curre
 ## License
 
 GPL-3.0, see `LICENSE`.
+
+## Photos and song of the day
+
+- News posts (ONE, Walla, Ynet, Sport1, Sport5) go out as a photo with the headline and link as its
+  caption. The photo is the story's own main picture (its `og:image`), else the picture in the feed.
+  If Telegram can't use the picture, the post goes out as text, as before. Podcast episodes use their
+  episode art. Forum threads stay text only.
+- Each morning from 9:00 Israel time the bot posts one supporter song from `src/songs.ts`, in full and
+  exactly as written there. It goes through the whole list without repeats, then starts again. With
+  no songs in the file, nothing is posted. Open `/song-preview` on the worker to see how the first
+  song (or `?id=...`) will look, without sending it.

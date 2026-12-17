@@ -1,3 +1,5 @@
+import { SONGS, type Song } from "./songs";
+
 export interface Env {
   SEEN_ARTICLES: KVNamespace;
   TELEGRAM_BOT_TOKEN: string;
@@ -16,6 +18,11 @@ interface Article {
   key?: string;
   // Records the source's first items separately from other pages under the same name
   primeKey?: string;
+  // How to find a picture for the post: "page" reads the story's own main photo (og:image) and falls
+  // back to the feed's picture; "feed" uses only the feed's picture; unset posts text only
+  photo?: "page" | "feed";
+  // The picture the feed itself gives for this item, if any
+  image?: string;
 }
 
 interface FeedSource {
@@ -28,25 +35,27 @@ interface FeedSource {
   lowPriority?: RegExp;
   // Forum feeds: dedupe by thread title per Israel day, so a busy thread posts at most once a day
   perThreadDaily?: boolean;
+  // See Article.photo. News: "page"; podcasts: "feed" (episode art); forum: none (text only)
+  photo?: "page" | "feed";
 }
 
 // 1. Feeds (RSS or Atom)
 const FEED_SOURCES: FeedSource[] = [
   // Walla Sport, Israeli football section (feed 3 was Walla's general news feed)
-  { name: "ONE", url: "https://www.one.co.il/rss", filter: true },
-  { name: "Walla! Sport", url: "https://rss.walla.co.il/feed/156", filter: true },
-  { name: "Ynet Sport", url: "https://www.ynet.co.il/Integration/StoryRss3.xml", filter: true },
+  { name: "ONE", url: "https://www.one.co.il/rss", filter: true, photo: "page" },
+  { name: "Walla! Sport", url: "https://rss.walla.co.il/feed/156", filter: true, photo: "page" },
+  { name: "Ynet Sport", url: "https://www.ynet.co.il/Integration/StoryRss3.xml", filter: true, photo: "page" },
   // Fans forum: new topics only, football and basketball sections
   // New topics, and new replies (each active thread at most once a day). Topics from the
   // "משמרות המהפכה של אוסישקין" board are low priority: they only fill leftover slots.
   { name: "השדים האדומים", url: "https://www.shedim.org/app.php/feed/topics", filter: false, lowPriority: /משמרות\s*המהפכה/, perThreadDaily: true },
   { name: "השדים האדומים", url: "https://www.shedim.org/app.php/feed", filter: false, lowPriority: /משמרות\s*המהפכה/, perThreadDaily: true },
   // Fan podcasts: every new episode
-  { name: "🎙 לא מציאה", url: "https://anchor.fm/s/f5edc8f8/podcast/rss", filter: false },
-  { name: "🎙 צבע אדום", url: "https://rss.castbox.fm/everest/174e9e5db0274cc790be16a25d715c7c.xml", filter: false },
-  { name: "🎙 קורבה פוד", url: "https://anchor.fm/s/108c95a00/podcast/rss", filter: false },
-  { name: "🎙 הפוֹדל", url: "https://anchor.fm/s/108756314/podcast/rss", filter: false },
-  { name: "🎙 ONE הפועל תל אביב", url: "https://www.omnycontent.com/d/playlist/ae6ed7c5-9419-4a64-8b67-ae6e00cf868a/3616e511-acde-44a4-b246-ae7600d2f756/7602ca6b-0bdc-41ec-af31-ae7600d3540c/podcast.rss", filter: false },
+  { name: "🎙 לא מציאה", url: "https://anchor.fm/s/f5edc8f8/podcast/rss", filter: false, photo: "feed" },
+  { name: "🎙 צבע אדום", url: "https://rss.castbox.fm/everest/174e9e5db0274cc790be16a25d715c7c.xml", filter: false, photo: "feed" },
+  { name: "🎙 קורבה פוד", url: "https://anchor.fm/s/108c95a00/podcast/rss", filter: false, photo: "feed" },
+  { name: "🎙 הפוֹדל", url: "https://anchor.fm/s/108756314/podcast/rss", filter: false, photo: "feed" },
+  { name: "🎙 ONE הפועל תל אביב", url: "https://www.omnycontent.com/d/playlist/ae6ed7c5-9419-4a64-8b67-ae6e00cf868a/3616e511-acde-44a4-b246-ae7600d2f756/7602ca6b-0bdc-41ec-af31-ae7600d3540c/podcast.rss", filter: false, photo: "feed" },
 ];
 
 // 2. Pages without a working feed, read as HTML. Sport5 dropped its RSS feed. (ONE's home page is now
@@ -63,6 +72,7 @@ interface HtmlSource {
   // Set when a new page joins an existing name, so its current headlines are recorded, not posted
   primeKey?: string;
 }
+// The HTML pages are all news sites: their posts carry the story's main photo
 
 const HTML_SOURCES: HtmlSource[] = [
   {
@@ -124,6 +134,69 @@ function parseItemDate(item: string): number | null {
   return null;
 }
 
+// Only plain web addresses are passed to Telegram as a picture
+function cleanImageUrl(raw: string | undefined, base: string): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const u = new URL(decodeHtmlEntities(raw).trim(), base);
+    return u.protocol === "https:" || u.protocol === "http:" ? u.toString() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// The item's own picture: <media:content>/<media:thumbnail>, an image <enclosure>, an episode's
+// <itunes:image>, or else the first <img> inside the description
+function feedItemImage(item: string, base: string): string | undefined {
+  const attr = (tag: string, name: string) =>
+    item.match(new RegExp(`<${tag}\\b[^>]*\\b${name}=["']([^"']+)["']`, "i"))?.[1];
+  const media = item.match(/<media:content\b[^>]*>/i)?.[0];
+  if (media && !/medium=["'](video|audio)["']|type=["'](video|audio)/i.test(media)) {
+    const url = media.match(/\burl=["']([^"']+)["']/i)?.[1];
+    if (url) return cleanImageUrl(url, base);
+  }
+  const enclosure = item.match(/<enclosure\b[^>]*type=["']image\/[^>]*>/i)?.[0];
+  const fromEnclosure = enclosure?.match(/\burl=["']([^"']+)["']/i)?.[1];
+  const direct = attr("media:thumbnail", "url") ?? fromEnclosure ?? attr("itunes:image", "href");
+  if (direct) return cleanImageUrl(direct, base);
+  // Descriptions often hold escaped HTML: decode the entities, keep the tags
+  const desc = (item.match(/<(description|summary|content:encoded)[^>]*>([\s\S]*?)<\/\1>/i)?.[2] ?? "")
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'");
+  return cleanImageUrl(desc.match(/<img\b[^>]*\bsrc=["']([^"']+)["']/i)?.[1], base);
+}
+
+// The story page's main photo, from its <head> (og:image, else twitter:image). Reads at most the
+// first 300 KB and stops at </head>, so a large page costs little.
+async function pageMainImage(url: string): Promise<string | undefined> {
+  try {
+    const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (compatible; HTAFC-News-Bot/1.0)" } });
+    if (!res.ok || !res.body) return undefined;
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let head = "";
+    while (head.length < 300_000) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      head += decoder.decode(value, { stream: true });
+      if (/<\/head>/i.test(head)) break;
+    }
+    reader.cancel().catch(() => {});
+    for (const name of ["og:image", "og:image:url", "og:image:secure_url", "twitter:image"]) {
+      const tag = head.match(new RegExp(`<meta\\b[^>]*(?:property|name)=["']${name}["'][^>]*>`, "i"))?.[0];
+      const content = tag?.match(/\bcontent=["']([^"']+)["']/i)?.[1];
+      const clean = cleanImageUrl(content, url);
+      if (clean) return clean;
+    }
+  } catch {
+    // No picture: the post goes out as text
+  }
+  return undefined;
+}
+
 function escapeHtml(str: string): string {
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
@@ -162,7 +235,8 @@ async function fetchFeedSource(source: FeedSource): Promise<Article[]> {
     const summary = decodeHtmlEntities(decodeHtmlEntities(rawSummary)).replace(/\s+/g, " ").slice(0, 600);
 
     if (title && url && (!source.filter || isRelevantFootballArticle(title, summary))) {
-      const article: Article = { source: source.name, title, url, published, lowPriority };
+      const article: Article = { source: source.name, title, url, published, lowPriority, photo: source.photo };
+      if (source.photo) article.image = feedItemImage(item, url);
       if (source.perThreadDaily) {
         const day = new Date(published ?? Date.now()).toLocaleDateString("en-CA", { timeZone: "Asia/Jerusalem" });
         article.key = `seen:thread:${source.name}:${title.slice(0, 150)}:${day}`;
@@ -194,7 +268,7 @@ async function fetchHtmlSource(source: HtmlSource): Promise<Article[]> {
     if (title.length <= 15) return;
     if (source.filter && !isRelevantFootballArticle(title)) return;
     seenUrls.add(href);
-    articles.push({ source: source.name, title, url: href, published: null, primeKey: source.primeKey });
+    articles.push({ source: source.name, title, url: href, published: null, primeKey: source.primeKey, photo: "page" });
   };
 
   const collect = {
@@ -229,19 +303,28 @@ async function fetchHtmlSource(source: HtmlSource): Promise<Article[]> {
   return articles;
 }
 
-async function sendTelegramMessage(env: Env, article: Article): Promise<boolean> {
-  const text = `🔴⚪ <b>${escapeHtml(article.source)}</b>\n${escapeHtml(article.title)}\n\n${article.url}`;
-  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+async function telegram(env: Env, method: string, body: Record<string, unknown>): Promise<boolean> {
+  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: env.TELEGRAM_CHAT_ID,
-      text,
-      parse_mode: "HTML",
-      disable_web_page_preview: false,
-    }),
+    body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, parse_mode: "HTML", ...body }),
   });
   return res.ok;
+}
+
+// Headline and link only (no article text), the same words with or without a picture
+function postText(article: Article): string {
+  return `🔴⚪ <b>${escapeHtml(article.source)}</b>\n${escapeHtml(article.title)}\n\n${article.url}`;
+}
+
+// With a picture: one photo post, the headline and link as its caption. If Telegram can't use the
+// picture (too big, blocked, not an image), the same post goes out as text, as before.
+async function sendTelegramMessage(env: Env, article: Article, image?: string): Promise<boolean> {
+  const text = postText(article);
+  if (image && text.length <= 1024) {
+    if (await telegram(env, "sendPhoto", { photo: image, caption: text })) return true;
+  }
+  return telegram(env, "sendMessage", { text, disable_web_page_preview: false });
 }
 
 // Forum links carry #p123 anchors; news links carry tracking queries. Keep the part that identifies the page.
@@ -370,12 +453,22 @@ async function checkAllFeeds(env: Env): Promise<number> {
   const start = (await env.SEEN_ARTICLES.get<LastSource>(LAST_SOURCE_KEY, "json")) ?? { source: "", count: 0 };
   let last: LastSource = now - (start.at ?? 0) > SAME_SOURCE_RESET_MS ? { ...start, count: 0 } : { ...start };
 
+  // Story pages read for photos this run. Each read is one more outgoing request, so the reads stop
+  // well inside the free plan's ~50 per run (sources + sends + photo reads + a few fallbacks).
+  let pageReadsLeft = Math.max(0, 45 - FEED_SOURCES.length - HTML_SOURCES.length - 2 * batch.length);
+
   let sentCount = 0;
   for (const next of batch) {
     // A third post in a row from the same source waits (not marked seen) until another source posts
     if (next.article.source === last.source && last.count >= MAX_SAME_SOURCE_IN_A_ROW) continue;
+    let image: string | undefined;
+    if (next.article.photo === "page" && pageReadsLeft > 0) {
+      pageReadsLeft--;
+      image = await pageMainImage(next.article.url);
+    }
+    image ??= next.article.image;
     // Send first; record only if Telegram accepted it, so failures retry next run
-    if (await sendTelegramMessage(env, next.article)) {
+    if (await sendTelegramMessage(env, next.article, image)) {
       const ttl = next.article.published === null ? SEEN_TTL_UNDATED : SEEN_TTL_DATED;
       await env.SEEN_ARTICLES.put(next.kvKey, "1", { expirationTtl: ttl });
       last =
@@ -391,9 +484,81 @@ async function checkAllFeeds(env: Env): Promise<number> {
   return sentCount;
 }
 
+// ---- Song of the day ----
+// One song each morning. The cron runs every 15 minutes; the first run from 9:00 Israel time posts
+// the day's song (summer or winter time alike). If no run gets through by noon, that day is skipped,
+// so a deploy late in the day doesn't post a song at an odd hour.
+const SONG_HOUR_FROM = 9;
+const SONG_HOUR_UNTIL = 12;
+const SONG_USED_KEY = "song:used"; // ids posted in the current round
+const songDayKey = (day: string) => `song:day:${day}`;
+
+function israelNow(): { day: string; hour: number } {
+  const now = new Date();
+  const day = now.toLocaleDateString("en-CA", { timeZone: "Asia/Jerusalem" });
+  const hour = Number(now.toLocaleString("en-GB", { timeZone: "Asia/Jerusalem", hour: "2-digit", hour12: false }));
+  return { day, hour };
+}
+
+// The post, as one or more messages (Telegram allows 4,096 characters per message, so a very long
+// song continues in a second message, split between lines). The words are sent unchanged.
+function songMessages(song: Song): string[] {
+  const head = [`🎶 <b>שיר היום</b>`, `<b>${escapeHtml(song.title)}</b>`];
+  if (song.melody) head.push(escapeHtml(song.melody));
+  const tail = song.youtube ? `\n\n▶️ ${escapeHtml(song.youtube)}` : "";
+  const lines = song.lyrics.replace(/^\n+|\s+$/g, "").split("\n").map(escapeHtml);
+
+  const LIMIT = 4000;
+  const messages: string[] = [];
+  let current = head.join("\n") + "\n\n";
+  for (const line of lines) {
+    if (current.length + line.length + 1 > LIMIT) {
+      messages.push(current.trimEnd());
+      current = "";
+    }
+    current += line + "\n";
+  }
+  current = current.trimEnd() + tail;
+  messages.push(current);
+  return messages;
+}
+
+// Picks a song not posted in this round, at random. When every song has had its day, a new round starts.
+async function pickSong(env: Env): Promise<{ song: Song; used: string[] } | null> {
+  if (SONGS.length === 0) return null;
+  let used = (await env.SEEN_ARTICLES.get<string[]>(SONG_USED_KEY, "json")) ?? [];
+  let left = SONGS.filter((s) => !used.includes(s.id));
+  if (left.length === 0) {
+    used = [];
+    left = SONGS;
+  }
+  return { song: left[Math.floor(Math.random() * left.length)], used };
+}
+
+async function maybeSendSongOfTheDay(env: Env): Promise<boolean> {
+  const { day, hour } = israelNow();
+  if (hour < SONG_HOUR_FROM || hour >= SONG_HOUR_UNTIL) return false;
+  if (await env.SEEN_ARTICLES.get(songDayKey(day))) return false;
+  const pick = await pickSong(env);
+  if (!pick) return false;
+
+  for (const text of songMessages(pick.song)) {
+    // A failed send leaves the day open, so the next run tries again (until noon)
+    if (!(await telegram(env, "sendMessage", { text, disable_web_page_preview: !pick.song.youtube }))) return false;
+  }
+  await env.SEEN_ARTICLES.put(songDayKey(day), pick.song.id, { expirationTtl: 3 * 86400 });
+  await env.SEEN_ARTICLES.put(SONG_USED_KEY, JSON.stringify([...pick.used, pick.song.id]));
+  return true;
+}
+
 export default {
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(checkAllFeeds(env));
+    ctx.waitUntil(
+      (async () => {
+        await maybeSendSongOfTheDay(env).catch(() => false);
+        await checkAllFeeds(env);
+      })(),
+    );
   },
 
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -408,6 +573,15 @@ export default {
       } catch (err) {
         return new Response(`Run failed: ${err instanceof Error ? err.message : String(err)}`, { status: 500 });
       }
+    }
+    // Shows the next song posts as they would look, without sending anything
+    if (url.pathname === "/song-preview") {
+      if (SONGS.length === 0) return new Response("No songs yet: add them in src/songs.ts.");
+      const id = url.searchParams.get("id");
+      const song = SONGS.find((s) => s.id === id) ?? SONGS[0];
+      return new Response(songMessages(song).join("\n\n----- next message -----\n\n"), {
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+      });
     }
     return new Response("HTAFC News Bot is running.");
   },
