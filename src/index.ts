@@ -84,7 +84,8 @@ const HTML_SOURCES: HtmlSource[] = [
 
 // Hapoel Tel Aviv football, minus basketball news, for the general sports feeds
 const INCLUDE_REGEX = /הפועל\s*(תל\s*אביב|ת["״']א)/;
-const EXCLUDE_REGEX = /(יורוליג|ליגת\s*העל\s*בסל|איטודיס|כדורסל|יד\s*אליהו|היכל\s*שלמה)/;
+// Basketball, and betting-odds pieces (ONE's "ב-Winner קבעו את היחסים...") that list the club among others
+const EXCLUDE_REGEX = /(יורוליג|ליגת\s*העל\s*בסל|איטודיס|כדורסל|יד\s*אליהו|היכל\s*שלמה|פנרבחצ'ה|Winner|ווינר|היחסים|יחסי\s*ההימורים)/i;
 // Headlines often skip the club's name and use the nickname or a key person instead
 // (coach Elinav Barda, CEO Guy Primor, owner Moise Safra)
 const KEY_NAMES_REGEX = /(האדומים|ברדה|פרימור|ספרא)/;
