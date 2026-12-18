@@ -210,6 +210,11 @@ async function fetchFeedSource(source: FeedSource): Promise<Article[]> {
   const xml = await res.text();
   // RSS uses <item>, Atom uses <entry>
   const items = xml.match(/<(item|entry)[\s>][\s\S]*?<\/\1>/gi) ?? [];
+  // The feed's own page (RSS channel <link>), used for items that carry no link of their own,
+  // as some podcast hosts (Castbox) publish episodes with only a guid and an audio file
+  const channelLink = decodeHtmlEntities(
+    xml.replace(/<(item|entry)[\s>][\s\S]*?<\/\1>/gi, "").match(/<link>([\s\S]*?)<\/link>/i)?.[1] ?? "",
+  );
   const matches: Article[] = [];
 
   for (const item of items) {
@@ -228,7 +233,10 @@ async function fetchFeedSource(source: FeedSource): Promise<Article[]> {
       "";
     // Forum replies are titled "Forum • Re: Topic"; show and dedupe them as the thread itself
     const title = decodeHtmlEntities(rawTitle).replace(/(^|•\s*)Re:\s*/i, "$1");
-    const url = decodeHtmlEntities(rawLink);
+    const guid = decodeHtmlEntities(item.match(/<guid[^>]*>([\s\S]*?)<\/guid>/i)?.[1] ?? "");
+    // No link of its own: point to the feed's page and tell episodes apart by their guid
+    const linkless = !rawLink && !!channelLink && !!guid;
+    const url = linkless ? channelLink : decodeHtmlEntities(rawLink);
     const published = parseItemDate(item);
     // RSS: <description>; Atom: <summary>. Decoded twice: feeds often put escaped HTML inside it
     const rawSummary = item.match(/<(description|summary)[^>]*>([\s\S]*?)<\/\1>/i)?.[2] ?? "";
@@ -237,6 +245,7 @@ async function fetchFeedSource(source: FeedSource): Promise<Article[]> {
     if (title && url && (!source.filter || isRelevantFootballArticle(title, summary))) {
       const article: Article = { source: source.name, title, url, published, lowPriority, photo: source.photo };
       if (source.photo) article.image = feedItemImage(item, url);
+      if (linkless) article.key = `seen:guid:${source.name}:${guid.slice(0, 200)}`;
       if (source.perThreadDaily) {
         const day = new Date(published ?? Date.now()).toLocaleDateString("en-CA", { timeZone: "Asia/Jerusalem" });
         article.key = `seen:thread:${source.name}:${title.slice(0, 150)}:${day}`;
